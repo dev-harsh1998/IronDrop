@@ -71,6 +71,8 @@ pub struct StreamBody {
     pub path: PathBuf,
     pub size: u64,
     pub chunk_size: usize,
+    pub offset: u64,
+    pub length: u64,
 }
 
 pub enum ResponseBody {
@@ -503,26 +505,15 @@ where
     S: tokio::io::AsyncWrite + Unpin,
 {
     let mut response_str = format!(
-        "HTTP/1.1 {} {}
-",
+        "HTTP/1.1 {} {}\r\n",
         response.status_code, response.status_text
     );
 
-    response_str.push_str(&format!(
-        "Server: irondrop/{}
-",
-        crate::VERSION
-    ));
-    response_str.push_str(
-        "Connection: close
-",
-    );
+    response_str.push_str(&format!("Server: irondrop/{}\r\n", crate::VERSION));
+    response_str.push_str("Connection: close\r\n");
 
     for (key, value) in &response.headers {
-        response_str.push_str(&format!(
-            "{key}: {value}
-"
-        ));
+        response_str.push_str(&format!("{key}: {value}\r\n"));
     }
 
     let has_content_length = response
@@ -535,7 +526,7 @@ where
             ResponseBody::StaticText(text) => Some(text.len()),
             ResponseBody::Binary(bytes) => Some(bytes.len()),
             ResponseBody::StaticBinary(bytes) => Some(bytes.len()),
-            ResponseBody::Stream(stream_body) => Some(stream_body.size as usize),
+            ResponseBody::Stream(stream_body) => Some(stream_body.length as usize),
             ResponseBody::AsyncStream(_) => None,
         };
         if let Some(length) = length_opt {
@@ -569,15 +560,33 @@ where
             body_sent += bytes.len() as u64;
         }
         ResponseBody::Stream(stream_body) => {
+            use tokio::io::AsyncSeekExt;
             let mut file = tokio::fs::File::open(&stream_body.path).await?;
-            let mut buffer = vec![0; stream_body.chunk_size];
+            file.seek(std::io::SeekFrom::Start(stream_body.offset))
+                .await?;
+            // Read at least 64 KiB per syscall for large files to cut async
+            // scheduling and syscall overhead, but never buffer more than the
+            // bytes still left to send. A larger user-configured chunk size is
+            // still honoured.
+            const MIN_STREAM_BUFFER: usize = 64 * 1024;
+            let buffer_size = stream_body
+                .chunk_size
+                .max(MIN_STREAM_BUFFER)
+                .min(stream_body.length.max(1) as usize);
+            let mut remaining = stream_body.length;
+            let mut buffer = vec![0; buffer_size];
             loop {
-                let bytes_read = file.read(&mut buffer).await?;
+                if remaining == 0 {
+                    break;
+                }
+                let want = (buffer.len() as u64).min(remaining) as usize;
+                let bytes_read = file.read(&mut buffer[..want]).await?;
                 if bytes_read == 0 {
                     break;
                 }
                 stream.write_all(&buffer[..bytes_read]).await?;
                 body_sent += bytes_read as u64;
+                remaining -= bytes_read as u64;
             }
         }
         ResponseBody::AsyncStream(mut receiver) => {

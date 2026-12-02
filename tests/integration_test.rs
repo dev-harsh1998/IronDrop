@@ -589,3 +589,135 @@ fn test_search_api_directory_paths_have_trailing_slash() {
         }
     }
 }
+
+/// A parsed raw HTTP/1.1 response used by the byte-range tests below.
+struct RawResponse {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl RawResponse {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// Sends a raw request with `Connection: close` and parses the response.
+fn raw_http_request(addr: SocketAddr, method: &str, path: &str, headers: &str) -> RawResponse {
+    use std::net::TcpStream;
+
+    let mut stream = TcpStream::connect(addr).expect("connect ok");
+    let request = format!(
+        "{} {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n{}\r\n",
+        method, path, headers
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+    stream.flush().unwrap();
+
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).unwrap();
+
+    let headers_end = buf
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("response headers")
+        + 4;
+    let head = String::from_utf8_lossy(&buf[..headers_end]);
+    let mut lines = head.lines();
+    let status = lines
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .expect("status line");
+    let headers = lines
+        .filter_map(|line| {
+            line.split_once(':')
+                .map(|(key, value)| (key.trim().to_string(), value.trim().to_string()))
+        })
+        .collect();
+
+    RawResponse {
+        status,
+        headers,
+        body: buf[headers_end..].to_vec(),
+    }
+}
+
+#[test]
+fn test_http_range_rfc_semantics() {
+    let server = setup_test_server(None, None);
+
+    let full = raw_http_request(server.addr, "GET", "/test.txt", "");
+    assert_eq!(full.status, 200);
+    let full_body = full.body.clone();
+    let len = full_body.len();
+    assert!(len > 10);
+
+    // bytes=<start>-<end>
+    let r = raw_http_request(server.addr, "GET", "/test.txt", "Range: bytes=0-4\r\n");
+    assert_eq!(r.status, 206);
+    let expected = format!("bytes 0-4/{len}");
+    assert_eq!(r.header("content-range"), Some(expected.as_str()));
+    assert_eq!(r.header("content-length"), Some("5"));
+    assert_eq!(r.body, full_body[0..5].to_vec());
+
+    // bytes=<start>- (open ended)
+    let r = raw_http_request(server.addr, "GET", "/test.txt", "Range: bytes=10-\r\n");
+    assert_eq!(r.status, 206);
+    let expected = format!("bytes 10-{}/{len}", len - 1);
+    assert_eq!(r.header("content-range"), Some(expected.as_str()));
+    assert_eq!(r.body, full_body[10..].to_vec());
+
+    // bytes=-<suffix> (last N bytes)
+    let r = raw_http_request(server.addr, "GET", "/test.txt", "Range: bytes=-5\r\n");
+    assert_eq!(r.status, 206);
+    let expected = format!("bytes {}-{}/{len}", len - 5, len - 1);
+    assert_eq!(r.header("content-range"), Some(expected.as_str()));
+    assert_eq!(r.body, full_body[len - 5..].to_vec());
+
+    // Over-long last-byte-pos is clamped instead of rejected (RFC 9110 14.1.2).
+    let r = raw_http_request(server.addr, "GET", "/test.txt", "Range: bytes=0-999999\r\n");
+    assert_eq!(r.status, 206);
+    let expected = format!("bytes 0-{}/{len}", len - 1);
+    assert_eq!(r.header("content-range"), Some(expected.as_str()));
+    assert_eq!(r.body, full_body);
+
+    // Range unit is case-insensitive.
+    let r = raw_http_request(server.addr, "GET", "/test.txt", "Range: Bytes=0-1\r\n");
+    assert_eq!(r.status, 206);
+    assert_eq!(r.body, full_body[0..2].to_vec());
+
+    // Unsatisfiable ranges return 416 with Content-Range: bytes */<size>.
+    for range in [
+        "Range: bytes=999999-",
+        "Range: bytes=5-2",
+        "Range: bytes=-0",
+    ] {
+        let r = raw_http_request(server.addr, "GET", "/test.txt", &format!("{range}\r\n"));
+        assert_eq!(r.status, 416, "range {range}");
+        let expected = format!("bytes */{len}");
+        assert_eq!(
+            r.header("content-range"),
+            Some(expected.as_str()),
+            "range {range}"
+        );
+        assert!(r.body.is_empty(), "range {range}");
+    }
+
+    // Multi-range requests fall back to a full 200 response.
+    let r = raw_http_request(server.addr, "GET", "/test.txt", "Range: bytes=0-1,3-4\r\n");
+    assert_eq!(r.status, 200);
+    assert_eq!(r.body, full_body);
+
+    // HEAD returns headers (real Content-Length, Accept-Ranges) with no body.
+    let r = raw_http_request(server.addr, "HEAD", "/test.txt", "");
+    assert_eq!(r.status, 200);
+    let expected = len.to_string();
+    assert_eq!(r.header("content-length"), Some(expected.as_str()));
+    assert_eq!(r.header("accept-ranges"), Some("bytes"));
+    assert!(r.body.is_empty());
+}
