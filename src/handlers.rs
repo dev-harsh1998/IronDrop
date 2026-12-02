@@ -493,6 +493,9 @@ pub fn handle_file_request(
             // GET requests are handled normally
             trace!("Processing GET request");
         }
+        "HEAD" => {
+            trace!("Processing HEAD request");
+        }
         "POST" => {
             // For now, POST requests are only accepted but not fully implemented
             // In a real implementation, this would handle file uploads
@@ -513,6 +516,7 @@ pub fn handle_file_request(
         }
     }
 
+    let is_head = request.method == "HEAD";
     let requested_path = PathBuf::from(request.path.strip_prefix('/').unwrap_or(&request.path));
     debug!("Requested path: {}", requested_path.display());
 
@@ -614,6 +618,20 @@ pub fn handle_file_request(
 
         let html_content =
             generate_directory_listing(&full_path, &request.path, config.as_ref(), page)?;
+        if is_head {
+            let mut map = HashMap::new();
+            map.insert(
+                "Content-Type".to_string(),
+                "text/html; charset=utf-8".to_string(),
+            );
+            map.insert("Content-Length".to_string(), html_content.len().to_string());
+            return Ok(Response {
+                status_code: 200,
+                status_text: "OK".to_string(),
+                headers: map,
+                body: ResponseBody::Binary(vec![]),
+            });
+        }
         Ok(Response {
             status_code: 200,
             status_text: "OK".to_string(),
@@ -649,6 +667,101 @@ pub fn handle_file_request(
             size, mime_type
         );
         trace!("Chunk size for streaming: {}", chunk_size);
+        // Single-range HTTP Range support (required by Android update_engine
+        // streaming: GET <zip> with Range: bytes=<start>-<end>).
+        // Headers are lowercased at parse time, so lookup "range".
+        let last_byte = size.saturating_sub(1);
+        let range_opt: Option<(u64, u64)> = if is_head {
+            None
+        } else {
+            request.headers.get("range").and_then(|v| {
+                let (unit, spec) = v.trim().split_once('=')?;
+                if !unit.trim().eq_ignore_ascii_case("bytes") {
+                    return None; // unknown range unit -> ignore the header
+                }
+                let spec = spec.trim();
+                if spec.contains(',') {
+                    return None; // multi-range not supported -> fall back to 200
+                }
+                if let Some(suffix) = spec.strip_prefix('-') {
+                    // bytes=-N : last N bytes. N == 0 is unsatisfiable.
+                    let n: u64 = suffix.trim().parse().ok()?;
+                    if n == 0 {
+                        return Some((size, last_byte)); // start >= size -> 416
+                    }
+                    let n = n.min(size);
+                    Some((size - n, last_byte))
+                } else if let Some((s, e)) = spec.split_once('-') {
+                    let start: u64 = s.trim().parse().ok()?;
+                    let end: u64 = if e.trim().is_empty() {
+                        last_byte
+                    } else {
+                        e.trim().parse().ok()?
+                    };
+                    // RFC 9110 14.1.2: an over-long last-byte-pos is clamped
+                    // to the final byte rather than rejecting the range.
+                    Some((start, end.min(last_byte)))
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some((start, end)) = range_opt {
+            if size == 0 || start >= size || start > end {
+                // 416 Range Not Satisfiable (Updater resume + update_engine expect this)
+                let mut map = HashMap::new();
+                map.insert("Content-Range".to_string(), format!("bytes */{}", size));
+                map.insert("Accept-Ranges".to_string(), "bytes".to_string());
+                map.insert("Content-Length".to_string(), "0".to_string());
+                return Ok(Response {
+                    status_code: 416,
+                    status_text: "Range Not Satisfiable".to_string(),
+                    headers: map,
+                    body: ResponseBody::Binary(vec![]),
+                });
+            }
+            let length = end - start + 1;
+            let mut map = HashMap::new();
+            map.insert("Content-Type".to_string(), mime_type.to_string());
+            map.insert("Content-Length".to_string(), length.to_string());
+            map.insert(
+                "Content-Range".to_string(),
+                format!("bytes {}-{}/{}", start, end, size),
+            );
+            map.insert("Accept-Ranges".to_string(), "bytes".to_string());
+            map.insert(
+                "Cache-Control".to_string(),
+                "public, max-age=3600".to_string(),
+            );
+            return Ok(Response {
+                status_code: 206,
+                status_text: "Partial Content".to_string(),
+                headers: map,
+                body: ResponseBody::Stream(crate::http::StreamBody {
+                    path: full_path.clone(),
+                    size,
+                    chunk_size,
+                    offset: start,
+                    length,
+                }),
+            });
+        }
+        if is_head {
+            let mut map = HashMap::new();
+            map.insert("Content-Type".to_string(), mime_type.to_string());
+            map.insert("Content-Length".to_string(), size.to_string());
+            map.insert("Accept-Ranges".to_string(), "bytes".to_string());
+            map.insert(
+                "Cache-Control".to_string(),
+                "public, max-age=3600".to_string(),
+            );
+            return Ok(Response {
+                status_code: 200,
+                status_text: "OK".to_string(),
+                headers: map,
+                body: ResponseBody::Binary(vec![]),
+            });
+        }
         Ok(Response {
             status_code: 200,
             status_text: "OK".to_string(),
@@ -667,6 +780,8 @@ pub fn handle_file_request(
                 path: full_path.clone(),
                 size,
                 chunk_size,
+                offset: 0,
+                length: size,
             }),
         })
     } else {
