@@ -1076,11 +1076,7 @@ fn load_tls_certs(
             path.display()
         )));
     }
-    info!(
-        "Loaded {} certificate(s) from {}",
-        certs.len(),
-        path.display()
-    );
+    info!("Loaded TLS certificate(s)");
     Ok(certs)
 }
 
@@ -1107,7 +1103,7 @@ fn load_tls_key(
         .ok_or_else(|| {
             AppError::InvalidConfiguration(format!("No private key found in {}", path.display()))
         })?;
-    info!("Loaded private key from {}", path.display());
+    info!("Loaded TLS private key");
     Ok(key)
 }
 
